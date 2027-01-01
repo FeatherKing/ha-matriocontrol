@@ -21,6 +21,7 @@ import socket
 import time
 import struct
 import logging
+import re
 import asyncio
 from typing import Dict, List, Any, Optional, Callable
 
@@ -207,6 +208,19 @@ class UniversalHNGSyncDecoder:
         
         return bass, treble
 
+# a zone command echo (82, command, value, 8-byte zone pattern) spliced into a name list
+_SPLICED_ECHO = re.compile(rb"\x82[\x01\x02\x03\x05\x08\x0d\x0e\x10][\x00-\xff][\x01\x02]{8}\xff", re.DOTALL)
+
+
+def _clean_name(raw: bytes) -> Optional[str]:
+    """Return a device-provided name, or None when its bytes are not readable text."""
+    try:
+        name = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return name[:16] if name and name.isprintable() else None
+
+
 class BroadcastDecoder:
     """Decodes broadcast packets from Matrio device"""
     
@@ -309,7 +323,7 @@ class BroadcastDecoder:
                 pos += 1
                 if pos + name_len > len(data):
                     break
-                zone_names[zone_id] = data[pos:pos + name_len].decode('ascii', errors='ignore')[:16]
+                zone_names[zone_id] = _clean_name(data[pos:pos + name_len])
                 pos += name_len
 
             input_names: Dict[int, str] = {}
@@ -320,8 +334,22 @@ class BroadcastDecoder:
                 pos += 1
                 if pos + name_len > len(data):
                     break
-                input_names[input_id] = data[pos:pos + name_len].decode('ascii', errors='ignore')[:16]
+                input_names[input_id] = _clean_name(data[pos:pos + name_len])
                 pos += name_len
+
+            # The amp can cut this list short and splice the echo of a zone
+            # command into it when a command arrives while it is being sent.
+            # Never store such a list: keep the names we have (the amp repeats
+            # the list after every sync) and apply the spliced echo instead.
+            # Input 8 (Wi-Fi) is not part of the list on some models, so an
+            # unreadable entry there is only leftover bytes and is dropped.
+            if input_names.get(8) is None:
+                input_names.pop(8, None)
+            wanted = [zone_names.get(i) for i in range(1, 9)] + [input_names.get(i) for i in range(1, 8)]
+            if any(name is None for name in wanted):
+                _LOGGER.info("Ignoring a damaged name list from the device")
+                echo = _SPLICED_ECHO.search(data)
+                return self._decode_command_data(echo.group(0)[1], echo.group(0)[2:10]) if echo else None
 
             if not zone_names and not input_names:
                 _LOGGER.debug("BroadcastDecoder: ALLNAMES payload yielded no names")
@@ -1448,7 +1476,10 @@ class MatrioController:
                 # Update input mappings with actual device names
                 for i in range(1, 9):
                     input_key = f"input_{i}"
-                    if input_key in allnames_data:
+                    if input_key in allnames_data and not (allnames_data[input_key] or '\n').isprintable():
+                        # damaged by a command echo: keep a usable name
+                        self.inputs[i] = "Wi-Fi" if i == 8 else self.inputs[i]
+                    elif input_key in allnames_data:
                         self.inputs[i] = allnames_data[input_key]
                         _LOGGER.debug("Updated input %d: %s", i, allnames_data[input_key])
 
